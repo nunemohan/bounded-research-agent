@@ -1,0 +1,22 @@
+{
+  "products": [
+    {
+      "product_id": "P101",
+      "product_name": "Laptop",
+      "price": 50000,
+      "category": "Electronics"
+    },
+    {
+      "product_id": "P102",
+      "product_name": "Mobile",
+      "price": 20000,
+      "category": "Electronics"
+    },
+    {
+      "product_id": "P103",
+      "product_name": "Tablet",
+      "price": 15000,
+      "category": "Electronics"
+    }
+  ]
+}
