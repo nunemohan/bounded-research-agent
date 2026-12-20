@@ -4,7 +4,5 @@
     "mobile": 18,
     "laptop": 18,
     "tablet": 18
-  },
-  "currency": "INR",
-  "country": "India"
+  }
 }

@@ -1,45 +1,67 @@
-from tools import (
-    search_product,
-    calculator,
-    knowledge_lookup
-)
+
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+
+from graph import graph
 
 
 def main():
 
-    print("\n===== SEARCH TOOL =====")
+    user_request = """
+    Find Laptop price, retrieve applicable GST rate,
+    calculate GST and provide the final amount.
+    """
 
-    product = search_product.invoke({
-        "product_name": "Laptop"
-    })
+    # Initial State
+    initial_state = {
+        "messages": [
+            HumanMessage(content=user_request)
+        ],
+        "iterations": 0,
+        "status": "running"
+    }
 
-    print(product)
+    print("\n========== USER REQUEST ==========")
+    print(user_request)
 
-    print("\n===== KNOWLEDGE LOOKUP =====")
+    # Execute complete LangGraph workflow
+    result = graph.invoke(
+        initial_state,
+        config={"recursion_limit": 20}
+    )
 
-    gst = knowledge_lookup.invoke({
-        "key": "gst_rates.laptop"
-    })
+    print("\n========== EXECUTION TRACE ==========")
 
-    print(gst)
+    for message in result["messages"]:
 
-    print("\n===== CALCULATOR TOOL =====")
+        if isinstance(message, HumanMessage):
+            print("\nUSER:")
+            print(message.content)
 
-    gst_amount = calculator.invoke({
-        "operation": "percentage",
-        "value1": product["price"],
-        "value2": gst["value"]
-    })
+        elif isinstance(message, AIMessage):
 
-    print(gst_amount)
+            if message.tool_calls:
+                print("\nAGENT TOOL DECISIONS:")
 
-    final_amount = calculator.invoke({
-        "operation": "add",
-        "value1": product["price"],
-        "value2": gst_amount["result"]
-    })
+                for tool_call in message.tool_calls:
+                    print(
+                        tool_call["name"],
+                        tool_call["args"]
+                    )
 
-    print(final_amount)
+            elif message.content:
+                print("\nAGENT RESPONSE:")
+                print(message.content)
+
+        elif isinstance(message, ToolMessage):
+            print(f"\nTOOL RESULT ({message.name}):")
+            print(message.content)
+
+    print("\n========== EXECUTION SUMMARY ==========")
+    print("Iterations:", result.get("iterations"))
+    print("Status:", result.get("status", "completed"))
+
+    if result.get("error"):
+        print("Error:", result["error"])
 
 
 if __name__ == "__main__":
