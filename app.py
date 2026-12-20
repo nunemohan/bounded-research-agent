@@ -1,67 +1,116 @@
 
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
+import json
+import os
 
-from graph import graph
+from dotenv import load_dotenv
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
+from langchain_core.messages import HumanMessage
+
+from graph import build_graph
+
+
+load_dotenv()
 
 
 def main():
 
-    user_request = """
-    Find Laptop price, retrieve applicable GST rate,
-    calculate GST and provide the final amount.
-    """
+    print("\n========== BOUNDED RESEARCH AGENT ==========")
 
-    # Initial State
+    user_request = input("\nEnter your request: ").strip()
+
+    if not user_request:
+        print("Please enter a request.")
+        return
+
+    # Reuse the same ID to continue a conversation.
+    thread_id = input(
+        "Enter Thread ID [laptop-demo]: "
+    ).strip() or "laptop-demo"
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
+    }
+
     initial_state = {
         "messages": [
             HumanMessage(content=user_request)
         ],
         "iterations": 0,
-        "status": "running"
+        "status": "running",
+        "approval_status": "pending"
     }
 
-    print("\n========== USER REQUEST ==========")
-    print(user_request)
+    # SQLite connection and checkpointer lifecycle
+    with SqliteSaver.from_conn_string(
+        "checkpoints.sqlite"
+    ) as checkpointer:
 
-    # Execute complete LangGraph workflow
-    result = graph.invoke(
-        initial_state,
-        config={"recursion_limit": 20}
-    )
+        graph = build_graph(checkpointer)
 
-    print("\n========== EXECUTION TRACE ==========")
+        print("\n[APPLICATION] Starting graph execution...")
 
-    for message in result["messages"]:
+        try:
 
-        if isinstance(message, HumanMessage):
-            print("\nUSER:")
-            print(message.content)
+            result = graph.invoke(
+                initial_state,
+                config=config
+            )
 
-        elif isinstance(message, AIMessage):
+            # Handle one or more human approval pauses
+            while result.get("__interrupt__"):
 
-            if message.tool_calls:
-                print("\nAGENT TOOL DECISIONS:")
+                interrupt_info = result["__interrupt__"][0]
 
-                for tool_call in message.tool_calls:
-                    print(
-                        tool_call["name"],
-                        tool_call["args"]
+                print("\n========== HUMAN APPROVAL ==========")
+
+                print(
+                    json.dumps(
+                        interrupt_info.value,
+                        indent=4
                     )
+                )
 
-            elif message.content:
-                print("\nAGENT RESPONSE:")
-                print(message.content)
+                decision = input(
+                    "\nApprove tool execution? (yes/no): "
+                ).strip().lower()
 
-        elif isinstance(message, ToolMessage):
-            print(f"\nTOOL RESULT ({message.name}):")
-            print(message.content)
+                approved = decision in {"yes", "y"}
 
-    print("\n========== EXECUTION SUMMARY ==========")
-    print("Iterations:", result.get("iterations"))
-    print("Status:", result.get("status", "completed"))
+                result = graph.invoke(
+                    Command(
+                        resume={
+                            "approved": approved
+                        }
+                    ),
+                    config=config
+                )
 
-    if result.get("error"):
-        print("Error:", result["error"])
+            print("\n========== FINAL RESULT ==========")
+
+            print(
+                json.dumps(
+                    result.get("final_response", {}),
+                    indent=4,
+                    ensure_ascii=False
+                )
+            )
+
+            print("\n========== EXECUTION SUMMARY ==========")
+            print("Thread ID:", thread_id)
+            print("Iterations:", result.get("iterations"))
+            print("Status:", result.get("status"))
+
+            if result.get("error"):
+                print("Error:", result["error"])
+
+        except Exception as exc:
+
+            print("\n[APPLICATION ERROR]")
+            print(str(exc))
 
 
 if __name__ == "__main__":

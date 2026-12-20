@@ -1,136 +1,287 @@
 
+import json
+import time
+
 from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import ToolNode, tools_condition
-from langchain_core.messages import AIMessage
+from langgraph.prebuilt import ToolNode
+from langgraph.types import interrupt, RetryPolicy
+
+from langchain_core.messages import AIMessage, ToolMessage
 
 from state import AgentState
-from nodes import agent_node
+from nodes import agent_node, finalize_node
 from tools import TOOLS
 
 
-# Maximum number of Agent Node executions
 MAX_ITERATIONS = 5
+MAX_TOOL_ATTEMPTS = 3
 
 
 # ----------------------------------
-# 1. Create Tool Node
+# 1. Tool Node
 # ----------------------------------
 
-tool_node = ToolNode(TOOLS)
-
-
-# ----------------------------------
-# 2. Iteration Limit Node
-# ----------------------------------
-
-def iteration_limit_node(state: AgentState):
-
-    print("\n[CONTROL] Maximum iterations reached.")
-
-    return {
-        "messages": [
-            AIMessage(
-                content=(
-                    "I stopped because the maximum execution "
-                    "limit was reached. Please try a simpler request."
-                )
-            )
-        ],
-        "status": "stopped",
-        "error": "Maximum iterations reached"
-    }
-
-
-# ----------------------------------
-# 3. Conditional Routing
-# ----------------------------------
-
-def route_after_agent(state: AgentState):
-
-    # Check whether the LLM requested tools
-    decision = tools_condition(state)
-
-    # If no tools are requested, finish
-    if decision == END:
-        print("\n[ROUTER] No more tool calls. Ending.")
-        return END
-
-    # If tool calls are requested, check the limit
-    if state.get("iterations", 0) >= MAX_ITERATIONS:
-        print("\n[ROUTER] Iteration limit reached.")
-        return "limit"
-
-    print("\n[ROUTER] Routing to Tool Node.")
-
-    return "tools"
-
-
-# ----------------------------------
-# 4. Build StateGraph
-# ----------------------------------
-
-workflow = StateGraph(AgentState)
-
-
-# ----------------------------------
-# 5. Register Nodes
-# ----------------------------------
-
-workflow.add_node("agent", agent_node)
-workflow.add_node("tools", tool_node)
-workflow.add_node("limit", iteration_limit_node)
-
-
-# ----------------------------------
-# 6. Define Entry Point
-# ----------------------------------
-
-workflow.add_edge(START, "agent")
-
-
-# ----------------------------------
-# 7. Define Conditional Edges
-# ----------------------------------
-
-workflow.add_conditional_edges(
-    "agent",
-    route_after_agent,
-    {
-        "tools": "tools",
-        END: END,
-        "limit": "limit"
-    }
+tool_node = ToolNode(
+    TOOLS,
+    handle_tool_errors=False
 )
 
 
 # ----------------------------------
-# 8. Create Cyclic Edge
+# 2. Tool Execution with Retry
 # ----------------------------------
 
-workflow.add_edge("tools", "agent")
+def execute_tools_with_retry(state: AgentState):
 
+    print("\n[TOOLS] Executing requested tools...")
 
-# ----------------------------------
-# 9. Stop Edge
-# ----------------------------------
+    last_message = state["messages"][-1]
 
-workflow.add_edge("limit", END)
+    for attempt in range(1, MAX_TOOL_ATTEMPTS + 1):
 
+        try:
 
-# ----------------------------------
-# 10. Compile Graph
-# ----------------------------------
+            result = tool_node.invoke(state)
 
-graph = workflow.compile()
+            print("[TOOLS] Execution successful.")
 
+            return result
 
-def finalize_node(state: AgentState):
+        except (TimeoutError, ConnectionError) as exc:
 
-    print("\n[CONTROL] Agent execution completed.")
+            print(
+                f"[TOOLS] Temporary failure. "
+                f"Attempt {attempt}/{MAX_TOOL_ATTEMPTS}: {exc}"
+            )
+
+            if attempt < MAX_TOOL_ATTEMPTS:
+                time.sleep(attempt)
+                continue
+
+            error_message = str(exc)
+
+        except Exception as exc:
+
+            print(f"[TOOLS] Non-retryable failure: {exc}")
+
+            error_message = str(exc)
+            break
+
+    # Return errors as ToolMessages so the agent can observe them.
+    error_messages = []
+
+    for call in last_message.tool_calls:
+
+        error_messages.append(
+            ToolMessage(
+                content=json.dumps({
+                    "status": "error",
+                    "message": error_message
+                }),
+                tool_call_id=call["id"],
+                name=call["name"]
+            )
+        )
 
     return {
-        "status": "completed",
-        "error": None
+        "messages": error_messages,
+        "error": error_message
     }
 
-workflow.add_node("finalize", finalize_node)
+
+# ----------------------------------
+# 3. Human Approval Node
+# ----------------------------------
+
+def approval_node(state: AgentState):
+
+    last_message = state["messages"][-1]
+
+    requested_tools = [
+        {
+            "name": call["name"],
+            "arguments": call["args"]
+        }
+        for call in last_message.tool_calls
+    ]
+
+    approval = interrupt({
+        "message": "Human approval required before tool execution.",
+        "requested_tools": requested_tools
+    })
+
+    approved = (
+        isinstance(approval, dict)
+        and approval.get("approved") is True
+    )
+
+    print(
+        "\n[APPROVAL]",
+        "Approved" if approved else "Rejected"
+    )
+
+    return {
+        "approval_status": (
+            "approved" if approved else "rejected"
+        )
+    }
+
+
+# ----------------------------------
+# 4. Approval Rejection Node
+# ----------------------------------
+
+def rejection_node(state: AgentState):
+
+    print("\n[CONTROL] Tool execution rejected by user.")
+
+    return {
+        "status": "rejected",
+        "final_response": {
+            "status": "rejected",
+            "answer": "Tool execution was not approved by the user.",
+            "product_name": None,
+            "base_price": None,
+            "gst_rate": None,
+            "gst_amount": None,
+            "final_amount": None
+        }
+    }
+
+
+# ----------------------------------
+# 5. Iteration Limit Node
+# ----------------------------------
+
+def iteration_limit_node(state: AgentState):
+
+    print("\n[CONTROL] Maximum agent iterations reached.")
+
+    return {
+        "status": "stopped",
+        "error": "Maximum agent iterations reached.",
+        "final_response": {
+            "status": "insufficient_data",
+            "answer": "Execution stopped because the iteration limit was reached.",
+            "product_name": None,
+            "base_price": None,
+            "gst_rate": None,
+            "gst_amount": None,
+            "final_amount": None
+        }
+    }
+
+
+# ----------------------------------
+# 6. Route After Agent
+# ----------------------------------
+
+def route_after_agent(state: AgentState):
+
+    last_message = state["messages"][-1]
+
+    if (
+        isinstance(last_message, AIMessage)
+        and last_message.tool_calls
+    ):
+
+        if state.get("iterations", 0) >= MAX_ITERATIONS:
+            return "limit"
+
+        return "approval"
+
+    return "finalize"
+
+
+# ----------------------------------
+# 7. Route After Approval
+# ----------------------------------
+
+def route_after_approval(state: AgentState):
+
+    if state.get("approval_status") == "approved":
+        return "tools"
+
+    return "rejected"
+
+
+# ----------------------------------
+# 8. Build StateGraph
+# ----------------------------------
+
+def build_graph(checkpointer):
+
+    workflow = StateGraph(AgentState)
+
+    # Register nodes
+    workflow.add_node(
+        "agent",
+        agent_node,
+        retry_policy=RetryPolicy(
+            max_attempts=3,
+            initial_interval=1.0,
+            max_interval=5.0
+        )
+    )
+
+    workflow.add_node(
+        "approval",
+        approval_node
+    )
+
+    workflow.add_node(
+        "tools",
+        execute_tools_with_retry
+    )
+
+    workflow.add_node(
+        "finalize",
+        finalize_node
+    )
+
+    workflow.add_node(
+        "rejected",
+        rejection_node
+    )
+
+    workflow.add_node(
+        "limit",
+        iteration_limit_node
+    )
+
+    # Entry
+    workflow.add_edge(START, "agent")
+
+    # Agent routing
+    workflow.add_conditional_edges(
+        "agent",
+        route_after_agent,
+        {
+            "approval": "approval",
+            "finalize": "finalize",
+            "limit": "limit"
+        }
+    )
+
+    # Human approval routing
+    workflow.add_conditional_edges(
+        "approval",
+        route_after_approval,
+        {
+            "tools": "tools",
+            "rejected": "rejected"
+        }
+    )
+
+    # Tool results return to agent
+    workflow.add_edge("tools", "agent")
+
+    # Terminal nodes
+    workflow.add_edge("finalize", END)
+    workflow.add_edge("rejected", END)
+    workflow.add_edge("limit", END)
+
+    # Compile with persistent checkpointer
+    return workflow.compile(
+        checkpointer=checkpointer
+    )
